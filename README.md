@@ -16,6 +16,7 @@ immota-gate init              # Generate config & starter list
 immota-gate check reddit.com  # Test domain classification
 immota-gate reload            # Hot-reload policy & lists
 immota-gate status            # Check systemd service status
+immota-gate stats             # Summarize JSON telemetry logs
 ```
 
 ## Configuration

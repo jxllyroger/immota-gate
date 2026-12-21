@@ -30,6 +30,8 @@ enum Cmd {
     Check { domain: String },
     /// Show background service status
     Status,
+    /// Summarize JSON telemetry logs
+    Stats,
 }
 
 #[derive(Deserialize)]
@@ -113,6 +115,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("[SYS] Reload signal sent");
             Ok(())
         }
+        Cmd::Stats => run_stats(&path),
         Cmd::Status => {
             let _ = Command::new("systemctl")
                 .args(["--user", "status", "immota-gate", "--no-pager"])
@@ -343,4 +346,61 @@ fn log_ev(
             let _ = f.write_all(j.as_bytes());
         }
     }
+}
+
+#[derive(Deserialize)]
+struct LogRec {
+    act: String,
+    host: String,
+    cat: String,
+}
+
+fn run_stats(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = load_cfg(path)?;
+    let log_p = cfg.server.log_file
+        .unwrap_or_else(|| "immota-gate.log".to_string());
+    if !Path::new(&log_p).exists() {
+        println!("[SYS] No telemetry log found at {}", log_p);
+        return Ok(());
+    }
+    let (mut ok, mut blk) = (0usize, 0usize);
+    let mut cats: HashMap<String, usize> = HashMap::new();
+    let mut hosts: HashMap<String, usize> = HashMap::new();
+
+    for line in fs::read_to_string(&log_p)?.lines() {
+        if let Ok(r) = serde_json::from_str::<LogRec>(line) {
+            if r.act == "BLOCK" {
+                blk += 1;
+                *cats.entry(r.cat).or_default() += 1;
+                let h = r.host.split(':').next().unwrap_or(&r.host);
+                *hosts.entry(h.to_string()).or_default() += 1;
+            } else {
+                ok += 1;
+            }
+        }
+    }
+    let tot = ok + blk;
+    let pct = if tot > 0 { (blk * 100) / tot } else { 0 };
+    println!("[SYS] IMMOTA-GATE TELEMETRY SUMMARY");
+    println!("      Total: {} | Allowed: {} | Blocked: {} ({}%)",
+        tot, ok, blk, pct);
+
+    let mut c_vec: Vec<_> = cats.into_iter().collect();
+    c_vec.sort_by(|a, b| b.1.cmp(&a.1));
+    if !c_vec.is_empty() {
+        println!("\n[SEC] Top Blocked Categories:");
+        for (c, n) in c_vec.iter().take(5) {
+            println!("      {:16} {}", c, n);
+        }
+    }
+
+    let mut h_vec: Vec<_> = hosts.into_iter().collect();
+    h_vec.sort_by(|a, b| b.1.cmp(&a.1));
+    if !h_vec.is_empty() {
+        println!("\n[SEC] Top Blocked Domains:");
+        for (h, n) in h_vec.iter().take(5) {
+            println!("      {:24} {}", h, n);
+        }
+    }
+    Ok(())
 }
