@@ -51,6 +51,8 @@ enum Cmd {
     Block { domain: String },
     /// Whitelist/unblock a specific domain immediately
     Allow { domain: String },
+    /// Toggle OS system DNS routing (on / off)
+    Sysdns { state: String },
     /// Show background service status
     Status,
     /// Open local Settings web UI
@@ -126,6 +128,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Cmd::Allow { domain } => {
             ui::apply_override(&dbp, "allow", &domain);
             println!("[OK ] Removed block for {}", domain);
+            Ok(())
+        }
+        Cmd::Sysdns { state } => {
+            let conn = db::open_db(&dbp)?;
+            let en = matches!(state.to_lowercase().as_str(), "on" | "1" | "true" | "enable");
+            sysdns::set_system_dns(&conn, en);
+            println!("[SYS] System DNS {}", if en { "enabled" } else { "restored" });
             Ok(())
         }
         Cmd::Check { domain } => {
@@ -293,6 +302,7 @@ async fn run_server(dbp: &Path) -> Result<(), Box<dyn std::error::Error>> {
             let host = match &kind {
                 ReqType::Connect(h) | ReqType::Http(h) => h.clone(),
             };
+            if host.starts_with("127.0.0.1:8080") || host.starts_with("localhost:8080") { return; }
 
             let blocked_cat = {
                 let g = eng.read().unwrap();
@@ -386,7 +396,8 @@ fn parse_req(req: &str) -> Option<ReqType> {
     let method = parts.next()?;
     let target = parts.next()?;
     if method == "CONNECT" {
-        return Some(ReqType::Connect(target.to_string()));
+        let addr = if target.contains(':') { target.to_string() } else { format!("{}:443", target) };
+        return Some(ReqType::Connect(addr));
     }
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
