@@ -42,7 +42,7 @@ fn is_running(win_proc: &Option<Child>) -> bool {
     {
         let _ = win_proc;
         Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", "immota-gate"])
+            .args(["--user", "is-active", "--quiet", "immota-dns"])
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
@@ -173,7 +173,7 @@ fn toggle_proxy(win_proc: &mut Option<Child>, active: bool) {
         let _ = win_proc;
         let act = if active { "stop" } else { "start" };
         let _ = Command::new("systemctl")
-            .args(["--user", act, "immota-gate"])
+            .args(["--user", act, "immota-dns"])
             .status();
     }
     #[cfg(not(target_os = "linux"))]

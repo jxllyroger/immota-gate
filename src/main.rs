@@ -125,7 +125,7 @@ fn trigger_reload() {
     #[cfg(unix)]
     {
         let _ = Command::new("systemctl")
-            .args(["--user", "reload", "immota-gate"])
+            .args(["--user", "reload", "immota-gate", "immota-dns"])
             .status();
         println!("[SYS] Reload signal sent");
     }
