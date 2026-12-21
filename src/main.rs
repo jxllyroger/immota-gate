@@ -30,8 +30,8 @@ enum Cmd {
     Dns {
         #[arg(short, long, default_value = "127.0.0.1:5353")]
         bind: String,
-        #[arg(short, long, default_value = "1.1.1.1:53")]
-        upstream: String,
+        #[arg(short, long)]
+        upstream: Option<String>,
     },
     /// Initialize SQLite database with default blocklists
     Init,
