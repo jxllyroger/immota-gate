@@ -8,7 +8,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::signal::unix::{SignalKind, signal};
 
 #[derive(Deserialize)]
 struct Config {
@@ -137,7 +136,9 @@ fn block_response(kind: &ReqType, host: &str, cat: &str) -> String {
     )
 }
 
+#[cfg(unix)]
 fn spawn_reloader(engine: Arc<RwLock<Engine>>, path: String) {
+    use tokio::signal::unix::{SignalKind, signal};
     tokio::spawn(async move {
         let mut hup = signal(SignalKind::hangup()).unwrap();
         while hup.recv().await.is_some() {
@@ -254,3 +255,6 @@ fn log_event(
         }
     }
 }
+
+#[cfg(not(unix))]
+fn spawn_reloader(_engine: Arc<RwLock<Engine>>, _path: String) {}
