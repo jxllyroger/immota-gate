@@ -1,3 +1,4 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod db;
 mod dns;
 mod sysdns;
@@ -153,9 +154,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Ui { bind } => ui::run_ui(&bind, dbp).await,
         Cmd::Status => {
-            let _ = Command::new("systemctl")
-                .args(["--user", "status", "immota-gate", "--no-pager"])
-                .status()?;
+            #[cfg(unix)]
+            let _ = Command::new("systemctl").args(["--user", "status", "immota-gate", "--no-pager"]).status()?;
+            #[cfg(windows)]
+            let _ = Command::new("schtasks").args(["/Query", "/TN", r"Immota\immota-dns", "/V", "/FO", "LIST"]).status()?;
             Ok(())
         }
         Cmd::Stats { watch } => run_stats(watch),
@@ -165,10 +167,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 pub(crate) fn trigger_reload() {
     #[cfg(unix)]
     {
-        let _ = Command::new("systemctl")
-            .args(["--user", "reload", "immota-gate", "immota-dns"])
-            .status();
+        let _ = Command::new("systemctl").args(["--user", "reload", "immota-gate", "immota-dns"]).status();
         println!("[SYS] Reload signal sent");
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::fs::write(db::db_path().with_file_name(".reload"), Utc::now().to_rfc3339());
+        println!("[SYS] Reload marker updated");
     }
 }
 
@@ -238,7 +243,7 @@ fn run_update(dbp: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM domains", [])?;
+    tx.execute("DELETE FROM domains WHERE category NOT IN ('manual', 'allow')", [])?;
     {
         let mut ins = tx.prepare(
             "INSERT OR IGNORE INTO domains (domain, category) \
@@ -354,7 +359,26 @@ fn spawn_reloader(engine: Arc<RwLock<Engine>>, dbp: std::path::PathBuf) {
 }
 
 #[cfg(not(unix))]
-fn spawn_reloader(_e: Arc<RwLock<Engine>>, _p: std::path::PathBuf) {}
+fn spawn_reloader(engine: Arc<RwLock<Engine>>, dbp: std::path::PathBuf) {
+    tokio::spawn(async move {
+        let marker = dbp.with_file_name(".reload");
+        let mut last = std::fs::metadata(&marker).and_then(|m| m.modified()).ok();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let cur = std::fs::metadata(&marker).and_then(|m| m.modified()).ok();
+            if cur.is_some() && cur != last {
+                last = cur;
+                if let Ok(conn) = db::open_db(&dbp) {
+                    if let Ok((rules, blocked)) = db::load_memory(&conn) {
+                        let c = rules.len();
+                        *engine.write().unwrap() = Engine { rules, blocked };
+                        println!("[SYS] Reloaded DB ({} rules)", c);
+                    }
+                }
+            }
+        }
+    });
+}
 
 fn parse_req(req: &str) -> Option<ReqType> {
     let mut lines = req.lines();

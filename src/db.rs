@@ -6,6 +6,10 @@ pub fn db_path() -> PathBuf {
     if let Ok(p) = std::env::var("IMMOTA_GATE_DB") {
         return PathBuf::from(p);
     }
+    #[cfg(target_os = "windows")]
+    if let Ok(a) = std::env::var("APPDATA") {
+        return PathBuf::from(a).join("immota-gate/immota.db");
+    }
     if let Ok(h) = std::env::var("HOME") {
         return PathBuf::from(h).join(".local/state/immota-gate/immota.db");
     }

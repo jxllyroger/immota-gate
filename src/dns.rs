@@ -16,7 +16,7 @@ pub async fn run_dns(
 
     let mut buf = [0u8; 512];
     loop {
-        let (len, peer) = sock.recv_from(&mut buf).await?;
+        let Ok((len, peer)) = sock.recv_from(&mut buf).await else { continue; };
         if len < 12 { continue; }
 
         let pkt = buf[..len].to_vec();
@@ -84,7 +84,7 @@ fn parse_question(pkt: &[u8]) -> Option<(String, u16, usize)> {
 fn build_sinkhole(req: &[u8], qtype: u16, qend: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(qend + 32);
     out.extend_from_slice(&req[0..2]); // Transaction ID
-    out.extend_from_slice(&[0x81, 0x83]); // Standard response, no error
+    out.extend_from_slice(&[0x81, 0x80]); // Standard response, no error
     out.extend_from_slice(&[0x00, 0x01]); // QDCOUNT = 1
     let ancount: u16 = if qtype == 1 || qtype == 28 { 1 } else { 0 };
     out.extend_from_slice(&ancount.to_be_bytes());
