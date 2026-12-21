@@ -399,6 +399,12 @@ pub(crate) fn log_ev(
 ) {
     let ts = Utc::now().to_rfc3339();
     println!("[{}] {} -> {} [{}]", act, peer, host, cat);
+    if act == "BLOCK" {
+        let dom = host.split(':').next().unwrap_or(host);
+        if let Ok(conn) = immota_core::open_core_db(&immota_core::core_db_path()) {
+            immota_core::log_security_event(&conn, "gate", "OUT", act, dom, cat);
+        }
+    }
     if let Some(mtx) = logger {
         let j = format!(
             "{{\"ts\":\"{}\",\"act\":\"{}\",\"peer\":\"{}\",\
