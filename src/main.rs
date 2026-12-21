@@ -1,4 +1,5 @@
 mod db;
+mod dns;
 
 use chrono::Utc;
 use clap::{Parser, Subcommand};
@@ -21,8 +22,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the egress proxy server (default)
+    /// Run the HTTP/HTTPS egress proxy (default)
     Serve,
+    /// Run the DNS sinkhole resolver
+    Dns {
+        #[arg(short, long, default_value = "127.0.0.1:5353")]
+        bind: String,
+        #[arg(short, long, default_value = "1.1.1.1:53")]
+        upstream: String,
+    },
     /// Initialize SQLite database with default blocklists
     Init,
     /// Download and update all subscribed blocklist URLs
@@ -53,7 +61,7 @@ enum ListCmd {
     Ls,
 }
 
-struct Engine {
+pub(crate) struct Engine {
     rules: HashMap<String, String>,
     blocked: HashSet<String>,
 }
@@ -79,6 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.cmd.unwrap_or(Cmd::Serve) {
         Cmd::Serve => run_server(&dbp).await,
+        Cmd::Dns { bind, upstream } => start_dns(&dbp, &bind, &upstream).await,
         Cmd::Init => {
             let conn = db::open_db(&dbp)?;
             db::seed_defaults(&conn)?;
@@ -330,7 +339,7 @@ fn parse_req(req: &str) -> Option<ReqType> {
     None
 }
 
-fn check_fast<'a>(host: &str, eng: &'a Engine) -> Option<&'a str> {
+pub(crate) fn check_fast<'a>(host: &str, eng: &'a Engine) -> Option<&'a str> {
     let stripped = host.trim_start_matches("https://").trim_start_matches("http://");
     let raw = stripped.split('/').next().unwrap_or(stripped).split(':').next().unwrap_or(stripped);
     let dom = raw.to_lowercase();
@@ -347,7 +356,7 @@ fn check_fast<'a>(host: &str, eng: &'a Engine) -> Option<&'a str> {
     }
 }
 
-fn log_ev(
+pub(crate) fn log_ev(
     logger: &Option<Arc<Mutex<fs::File>>>,
     act: &str,
     peer: &str,
@@ -422,4 +431,24 @@ fn print_stats() -> Result<(), Box<dyn std::error::Error>> {
         for (h, n) in h_v.iter().take(5) { println!("      {:24} {}", h, n); }
     }
     Ok(())
+}
+
+async fn start_dns(
+    dbp: &Path,
+    bind: &str,
+    upstream: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = db::open_db(dbp)?;
+    db::seed_defaults(&conn)?;
+    let (rules, blocked) = db::load_memory(&conn)?;
+    drop(conn);
+
+    let lp = log_path();
+    if let Some(par) = lp.parent() { let _ = fs::create_dir_all(par); }
+    let f = OpenOptions::new().create(true).append(true).open(&lp)?;
+    let logger = Some(Arc::new(Mutex::new(f)));
+
+    let eng = Arc::new(RwLock::new(Engine { rules, blocked }));
+    spawn_reloader(Arc::clone(&eng), dbp.to_path_buf());
+    dns::run_dns(bind, upstream, eng, logger).await
 }
