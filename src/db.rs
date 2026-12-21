@@ -52,6 +52,10 @@ pub fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
         );
         add_source(conn, "ads", &ads)?;
         add_source(conn, "social", &soc)?;
+        let tel = format!(
+            "{}/hagezi/dns-blocklists/main/wildcard/native.winoffice-onlydomains.txt", b
+        );
+        add_source(conn, "telemetry", &tel)?;
         conn.execute(
             "INSERT OR IGNORE INTO domains (domain, category) \
              VALUES ('example.com', 'telemetry')", []
