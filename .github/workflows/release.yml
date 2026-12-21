@@ -14,24 +14,35 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            bin: immota-gate
-            asset: immota-gate-linux-x86_64
+            gate_bin: immota-gate
+            tray_bin: immota-tray
+            gate_out: immota-gate-linux-x86_64
+            tray_out: immota-tray-linux-x86_64
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            bin: immota-gate.exe
-            asset: immota-gate-windows-x86_64.exe
+            gate_bin: immota-gate.exe
+            tray_bin: immota-tray.exe
+            gate_out: immota-gate-windows-x86_64.exe
+            tray_out: immota-tray-windows-x86_64.exe
 
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux tray deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev
       - name: Build release
-        run: cargo build --release --bin immota-gate
-      - name: Rename asset
+        run: cargo build --release
+      - name: Prepare assets
         shell: bash
-        run: cp target/release/${{ matrix.bin }} ${{ matrix.asset }}
+        run: |
+          cp target/release/${{ matrix.gate_bin }} ${{ matrix.gate_out }}
+          cp target/release/${{ matrix.tray_bin }} ${{ matrix.tray_out }}
       - name: Upload to Release
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.asset }}
+          files: |
+            ${{ matrix.gate_out }}
+            ${{ matrix.tray_out }}
