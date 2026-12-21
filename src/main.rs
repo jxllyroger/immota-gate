@@ -31,7 +31,10 @@ enum Cmd {
     /// Show background service status
     Status,
     /// Summarize JSON telemetry logs
-    Stats,
+    Stats {
+        #[arg(short, long)]
+        watch: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -115,7 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("[SYS] Reload signal sent");
             Ok(())
         }
-        Cmd::Stats => run_stats(&path),
+        Cmd::Stats { watch } => run_stats(&path, watch),
         Cmd::Status => {
             let _ = Command::new("systemctl")
                 .args(["--user", "status", "immota-gate", "--no-pager"])
@@ -355,7 +358,25 @@ struct LogRec {
     cat: String,
 }
 
-fn run_stats(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn run_stats(
+    path: &Path,
+    watch: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    loop {
+        if watch {
+            print!("\x1B[2J\x1B[1;1H");
+        }
+        print_stats(path)?;
+        if !watch {
+            break;
+        }
+        println!("\n[SYS] Watching live (Ctrl+C to exit)...");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    Ok(())
+}
+
+fn print_stats(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = load_cfg(path)?;
     let log_p = cfg.server.log_file
         .unwrap_or_else(|| "immota-gate.log".to_string());
