@@ -1,5 +1,6 @@
 mod db;
 mod dns;
+mod sysdns;
 
 use chrono::Utc;
 use clap::{Parser, Subcommand};
@@ -46,6 +47,8 @@ enum Cmd {
     Check { domain: String },
     /// Show background service status
     Status,
+    /// Set or view fallback DNS restored on stop (e.g. 1.1.1.1 or auto)
+    Fallback { dns: Option<String> },
     /// Summarize JSON telemetry logs
     Stats {
         #[arg(short, long)]
@@ -109,6 +112,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Reload => {
             trigger_reload();
+            Ok(())
+        }
+        Cmd::Fallback { dns } => {
+            let conn = db::open_db(&dbp)?;
+            if let Some(val) = dns {
+                sysdns::save_upstream(&conn, &val);
+                println!("[SYS] Fallback DNS set to: {}", val);
+            } else {
+                println!("[SYS] Current fallback DNS: {}", sysdns::get_upstream(&conn));
+            }
             Ok(())
         }
         Cmd::Status => {
