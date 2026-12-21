@@ -5,7 +5,7 @@ mod db;
 mod sysdns;
 
 use std::collections::HashMap;
-use std::process::{Child, Command};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -16,7 +16,7 @@ use tray_icon::menu::{
 use tray_icon::{Icon, TrayIconBuilder};
 
 fn silent_cmd(prog: &str) -> Command {
-    let mut c = Command::new(prog);
+    let c = Command::new(prog);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -157,9 +157,11 @@ fn main() {
     let sub_cats = Submenu::new("Blocked Categories", true);
 
     let mut cat_map: HashMap<MenuId, String> = HashMap::new();
+    let mut cat_items: HashMap<String, CheckMenuItem> = HashMap::new();
     for (name, blk) in &cats {
         let chk = CheckMenuItem::new(name, true, *blk, None);
         cat_map.insert(chk.id().clone(), name.clone());
+        cat_items.insert(name.clone(), chk.clone());
         let _ = sub_cats.append(&chk);
     }
 
@@ -220,6 +222,15 @@ fn main() {
             }
         }
 
+        if let Ok(mut st) = conn.prepare("SELECT name, blocked FROM categories") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))) {
+                for (name, blk) in rows.flatten() {
+                    if let Some(item) = cat_items.get(&name) {
+                        if item.is_checked() != blk { item.set_checked(blk); }
+                    }
+                }
+            }
+        }
         let now_active = bg_state.load(Ordering::Relaxed);
         if now_active != active {
             active = now_active;

@@ -27,7 +27,8 @@ fn set_linux_dns(conn: &Connection, enable: bool) {
     if enable {
         let cur = silent_cmd("nmcli").args(["-g", "ipv4.dns", "con", "show", &name]).output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        if !cur.is_empty() && !cur.contains("127.0.0.1") { save_upstream(conn, &cur); }
+        let existing = get_upstream(conn);
+        if (existing == "auto" || existing.is_empty()) && !cur.is_empty() && !cur.contains("127.0.0.1") { save_upstream(conn, &cur); }
         let _ = silent_cmd("nmcli").args(["con", "mod", &name, "ipv4.ignore-auto-dns", "yes"]).status();
         let _ = silent_cmd("nmcli").args(["con", "mod", &name, "ipv4.dns", "127.0.0.1"]).status();
         let _ = silent_cmd("nmcli").args(["con", "up", &name]).status();
@@ -62,7 +63,8 @@ fn set_windows_dns(conn: &Connection, enable: bool) {
                 .args(["-NoProfile", "-Command", &format!("(Get-DnsClientServerAddress -InterfaceAlias '{}' -AddressFamily IPv4).ServerAddresses -join ','", iface.replace('\'', "''"))])
                 .output() {
                 let cur = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !cur.is_empty() && !cur.contains("127.0.0.1") {
+                let existing = get_upstream(conn);
+                if (existing == "auto" || existing.is_empty()) && !cur.is_empty() && !cur.contains("127.0.0.1") {
                     save_upstream(conn, cur.split(',').next().unwrap_or("auto"));
                 }
             }
@@ -80,7 +82,7 @@ fn set_windows_dns(conn: &Connection, enable: bool) {
     let _ = silent_cmd("ipconfig").arg("/flushdns").status();
 }
 fn silent_cmd(prog: &str) -> Command {
-    let mut c = Command::new(prog);
+    let c = Command::new(prog);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
