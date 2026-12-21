@@ -1,0 +1,11 @@
+[server]
+bind_addr = "127.0.0.1:8080"
+lists_dir = "lists"
+log_file = "immota-gate.log"
+
+[policy]
+blocked_categories = ["social", "ads", "telemetry"]
+
+[domains]
+"example.com" = "telemetry"
+"rust-lang.org" = "dev"

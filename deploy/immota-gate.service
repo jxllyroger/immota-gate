@@ -1,0 +1,14 @@
+[Unit]
+Description=Immota Gate Egress Proxy
+After=network.target
+
+[Service]
+Type=simple
+Environment=IMMOTA_GATE_CONFIG=%h/.config/immota-gate/policy.toml
+ExecStart=%h/.local/bin/immota-gate
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

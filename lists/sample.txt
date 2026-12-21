@@ -1,0 +1,3 @@
+# Add one domain per line (filename = category name)
+doubleclick.net
+googlesyndication.com
