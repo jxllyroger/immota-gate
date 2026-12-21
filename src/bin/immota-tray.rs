@@ -139,11 +139,11 @@ fn main() {
             } else if ev.id == i_toggle.id() {
                 toggle_proxy(&mut win_proc, active);
             } else if ev.id == i_settings.id() {
-                let _ = Command::new("immota-gate").arg("ui").spawn();
+                let _ = Command::new("immota").arg("ui").spawn();
                 #[cfg(target_os = "linux")]
-                let _ = Command::new("xdg-open").arg("http://127.0.0.1:8081").spawn();
+                let _ = Command::new("xdg-open").arg("http://127.0.0.1:8085").spawn();
                 #[cfg(target_os = "windows")]
-                let _ = Command::new("cmd").args(["/C", "start", "http://127.0.0.1:8081"]).spawn();
+                let _ = Command::new("cmd").args(["/C", "start", "http://127.0.0.1:8085"]).spawn();
             } else if ev.id == i_update.id() {
                 let _ = Command::new("immota-gate").arg("update").spawn();
             } else if ev.id == i_reload.id() {
