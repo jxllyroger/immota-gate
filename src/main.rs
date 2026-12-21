@@ -1,11 +1,12 @@
+mod db;
+
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
@@ -22,11 +23,18 @@ struct Cli {
 enum Cmd {
     /// Run the egress proxy server (default)
     Serve,
-    /// Generate default config and lists directory
+    /// Initialize SQLite database with default blocklists
     Init,
-    /// Hot-reload policy.toml and category lists
+    /// Download and update all subscribed blocklist URLs
+    Update,
+    /// Manage subscribed blocklist URLs
+    List {
+        #[command(subcommand)]
+        action: ListCmd,
+    },
+    /// Hot-reload rules from SQLite database
     Reload,
-    /// Test how a domain is classified by active rules
+    /// Test how a domain is classified
     Check { domain: String },
     /// Show background service status
     Status,
@@ -37,24 +45,12 @@ enum Cmd {
     },
 }
 
-#[derive(Deserialize)]
-struct Config {
-    server: ServerCfg,
-    policy: PolicyCfg,
-    #[serde(default)]
-    domains: HashMap<String, String>,
-}
-
-#[derive(Deserialize)]
-struct ServerCfg {
-    bind_addr: String,
-    lists_dir: Option<String>,
-    log_file: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct PolicyCfg {
-    blocked_categories: HashSet<String>,
+#[derive(Subcommand)]
+enum ListCmd {
+    /// Add a remote blocklist URL to a category
+    Add { category: String, url: String },
+    /// List configured blocklist URLs
+    Ls,
 }
 
 struct Engine {
@@ -67,44 +63,35 @@ enum ReqType {
     Http(String),
 }
 
-fn base_dir() -> PathBuf {
-    if let Ok(h) = env::var("HOME") {
-        return PathBuf::from(h).join(".config/immota-gate");
-    }
-    if let Ok(a) = env::var("APPDATA") {
-        return PathBuf::from(a).join("immota-gate");
-    }
-    PathBuf::from(".")
+fn bind_addr() -> String {
+    std::env::var("IMMOTA_GATE_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:8080".to_string())
 }
 
-fn cfg_path() -> PathBuf {
-    if let Ok(p) = env::var("IMMOTA_GATE_CONFIG") {
-        return PathBuf::from(p);
-    }
-    let xdg = base_dir().join("policy.toml");
-    if xdg.exists() { return xdg; }
-    PathBuf::from("policy.toml")
-}
-
-fn load_cfg(path: &Path) -> Result<Config, Box<dyn std::error::Error>> {
-    if !path.exists() {
-        eprintln!("[ERR] Config missing: {}", path.display());
-        eprintln!("[TIP] Run `immota-gate init` first.");
-        std::process::exit(1);
-    }
-    Ok(toml::from_str(&fs::read_to_string(path)?)?)
+fn log_path() -> std::path::PathBuf {
+    db::db_path().with_file_name("immota-gate.log")
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let path = cfg_path();
+    let dbp = db::db_path();
 
     match cli.cmd.unwrap_or(Cmd::Serve) {
-        Cmd::Serve => run_server(path).await,
-        Cmd::Init => run_init(),
+        Cmd::Serve => run_server(&dbp).await,
+        Cmd::Init => {
+            let conn = db::open_db(&dbp)?;
+            db::seed_defaults(&conn)?;
+            println!("[SYS] Initialized DB at {}", dbp.display());
+            println!("[TIP] Run `immota-gate update` to pull lists.");
+            Ok(())
+        }
+        Cmd::Update => run_update(&dbp),
+        Cmd::List { action } => run_list(&dbp, action),
         Cmd::Check { domain } => {
-            let eng = build_engine(&load_cfg(&path)?)?;
+            let conn = db::open_db(&dbp)?;
+            let (rules, blocked) = db::load_memory(&conn)?;
+            let eng = Engine { rules, blocked };
             match check_fast(&domain, &eng) {
                 Some(c) => println!("[BLK] {} -> [{}]", domain, c),
                 None => println!("[OK ] {} -> allowed", domain),
@@ -112,65 +99,129 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Cmd::Reload => {
-            let _ = Command::new("systemctl")
-                .args(["--user", "reload", "immota-gate"])
-                .status()?;
-            println!("[SYS] Reload signal sent");
+            trigger_reload();
             Ok(())
         }
-        Cmd::Stats { watch } => run_stats(&path, watch),
         Cmd::Status => {
             let _ = Command::new("systemctl")
                 .args(["--user", "status", "immota-gate", "--no-pager"])
                 .status()?;
             Ok(())
         }
+        Cmd::Stats { watch } => run_stats(watch),
     }
 }
 
-fn run_init() -> Result<(), Box<dyn std::error::Error>> {
-    let base = base_dir();
-    let lists = base.join("lists");
-    let pol = base.join("policy.toml");
-    fs::create_dir_all(&lists)?;
-
-    if !pol.exists() {
-        let dir = lists.display().to_string().replace('\\', "/");
-        let body = format!(
-            "[server]\nbind_addr = \"127.0.0.1:8080\"\n\
-            lists_dir = \"{}\"\n\n\
-            [policy]\nblocked_categories = [\"social\", \"ads\"]\n\n\
-            [domains]\n\"example.com\" = \"ads\"\n",
-            dir
-        );
-        fs::write(&pol, body)?;
-        println!("[SYS] Created {}", pol.display());
+fn trigger_reload() {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("systemctl")
+            .args(["--user", "reload", "immota-gate"])
+            .status();
+        println!("[SYS] Reload signal sent");
     }
-    let soc = lists.join("social.txt");
-    if !soc.exists() {
-        fs::write(&soc, "reddit.com\nx.com\ntiktok.com\n")?;
-        println!("[SYS] Created {}", soc.display());
+}
+
+fn run_list(
+    dbp: &Path,
+    act: ListCmd,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = db::open_db(dbp)?;
+    match act {
+        ListCmd::Add { category, url } => {
+            db::add_source(&conn, &category, &url)?;
+            println!("[SYS] Added [{}] -> {}", category, url);
+        }
+        ListCmd::Ls => {
+            let mut st = conn.prepare(
+                "SELECT category, url FROM list_sources ORDER BY category"
+            )?;
+            let rows = st.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (c, u) = r?;
+                println!("[{:12}] {}", c, u);
+            }
+        }
     }
     Ok(())
 }
 
-async fn run_server(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = load_cfg(&path)?;
-    let bind = cfg.server.bind_addr.clone();
+fn run_update(dbp: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut conn = db::open_db(dbp)?;
+    db::seed_defaults(&conn)?;
 
-    let logger = cfg.server.log_file.as_ref().map(|p| {
-        if let Some(par) = Path::new(p).parent() {
-            let _ = fs::create_dir_all(par);
+    let sources: Vec<(String, String)> = {
+        let mut st = conn.prepare(
+            "SELECT category, url FROM list_sources"
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        rows.filter_map(Result::ok).collect()
+    };
+
+    let client = reqwest::blocking::Client::new();
+    let mut parsed: Vec<(String, String)> = Vec::new();
+
+    for (cat, url) in &sources {
+        println!("[SYS] Fetching [{}] from {}...", cat, url);
+        let Ok(resp) = client.get(url).send() else {
+            eprintln!("[ERR] Failed to fetch {}", url);
+            continue;
+        };
+        let Ok(text) = resp.text() else { continue };
+        for line in text.lines() {
+            let clean = line.split('#').next().unwrap_or("").trim();
+            if clean.is_empty() { continue; }
+            let dom = clean
+                .strip_prefix("0.0.0.0 ")
+                .or_else(|| clean.strip_prefix("127.0.0.1 "))
+                .unwrap_or(clean)
+                .trim()
+                .to_lowercase();
+            if !dom.is_empty() && dom != "localhost" {
+                parsed.push((dom, cat.clone()));
+            }
         }
-        let f = OpenOptions::new().create(true).append(true).open(p);
-        Arc::new(Mutex::new(f.expect("log open failed")))
-    });
+    }
 
-    let engine = Arc::new(RwLock::new(build_engine(&cfg)?));
-    spawn_reloader(Arc::clone(&engine), path);
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM domains", [])?;
+    {
+        let mut ins = tx.prepare(
+            "INSERT OR IGNORE INTO domains (domain, category) \
+             VALUES (?1, ?2)"
+        )?;
+        for (d, c) in &parsed {
+            ins.execute(rusqlite::params![d, c])?;
+        }
+    }
+    tx.commit()?;
+    println!("[SYS] Committed {} rules to SQLite", parsed.len());
+    trigger_reload();
+    Ok(())
+}
 
+async fn run_server(dbp: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = db::open_db(dbp)?;
+    db::seed_defaults(&conn)?;
+    let (rules, blocked) = db::load_memory(&conn)?;
+    drop(conn);
+
+    let lp = log_path();
+    if let Some(par) = lp.parent() { let _ = fs::create_dir_all(par); }
+    let f = OpenOptions::new().create(true).append(true).open(&lp)?;
+    let logger = Some(Arc::new(Mutex::new(f)));
+
+    let count = rules.len();
+    let engine = Arc::new(RwLock::new(Engine { rules, blocked }));
+    spawn_reloader(Arc::clone(&engine), dbp.to_path_buf());
+
+    let bind = bind_addr();
     let listener = TcpListener::bind(&bind).await?;
-    println!("[SYS] immota-gate active on {}", bind);
+    println!("[SYS] immota-gate active on {} ({} rules)", bind, count);
 
     loop {
         let (mut client, peer) = listener.accept().await?;
@@ -188,12 +239,12 @@ async fn run_server(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 ReqType::Connect(h) | ReqType::Http(h) => h.clone(),
             };
 
-            let blocked = {
+            let blocked_cat = {
                 let g = eng.read().unwrap();
                 check_fast(&host, &g).map(String::from)
             };
 
-            if let Some(cat) = blocked {
+            if let Some(cat) = blocked_cat {
                 log_ev(&log, "BLOCK", &peer.to_string(), &host, &cat);
                 let resp = block_resp(&kind, &host, &cat);
                 let _ = client.write_all(resp.as_bytes()).await;
@@ -236,16 +287,16 @@ fn block_resp(kind: &ReqType, host: &str, cat: &str) -> String {
 }
 
 #[cfg(unix)]
-fn spawn_reloader(engine: Arc<RwLock<Engine>>, path: PathBuf) {
+fn spawn_reloader(engine: Arc<RwLock<Engine>>, dbp: std::path::PathBuf) {
     use tokio::signal::unix::{SignalKind, signal};
     tokio::spawn(async move {
         let mut hup = signal(SignalKind::hangup()).unwrap();
         while hup.recv().await.is_some() {
-            if let Ok(cfg) = load_cfg(&path) {
-                if let Ok(new_e) = build_engine(&cfg) {
-                    let c = new_e.rules.len();
-                    *engine.write().unwrap() = new_e;
-                    println!("[SYS] Reloaded ({} rules)", c);
+            if let Ok(conn) = db::open_db(&dbp) {
+                if let Ok((rules, blocked)) = db::load_memory(&conn) {
+                    let c = rules.len();
+                    *engine.write().unwrap() = Engine { rules, blocked };
+                    println!("[SYS] Reloaded DB ({} rules)", c);
                 }
             }
         }
@@ -253,42 +304,7 @@ fn spawn_reloader(engine: Arc<RwLock<Engine>>, path: PathBuf) {
 }
 
 #[cfg(not(unix))]
-fn spawn_reloader(_e: Arc<RwLock<Engine>>, _p: PathBuf) {}
-
-fn build_engine(cfg: &Config) -> io::Result<Engine> {
-    let mut rules = HashMap::new();
-    if let Some(dir) = &cfg.server.lists_dir {
-        load_dir(Path::new(dir), &mut rules)?;
-    }
-    for (dom, cat) in &cfg.domains {
-        rules.insert(dom.to_lowercase(), cat.clone());
-    }
-    Ok(Engine {
-        rules,
-        blocked: cfg.policy.blocked_categories.clone(),
-    })
-}
-
-fn load_dir(dir: &Path, map: &mut HashMap<String, String>) -> io::Result<()> {
-    if !dir.exists() { return Ok(()); }
-    for ent in fs::read_dir(dir)? {
-        let p = ent?.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("txt") {
-            continue;
-        }
-        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let cat = stem.to_string();
-        for line in fs::read_to_string(&p)?.lines() {
-            let clean = line.split('#').next().unwrap_or("").trim();
-            if !clean.is_empty() {
-                map.insert(clean.to_lowercase(), cat.clone());
-            }
-        }
-    }
-    Ok(())
-}
+fn spawn_reloader(_e: Arc<RwLock<Engine>>, _p: std::path::PathBuf) {}
 
 fn parse_req(req: &str) -> Option<ReqType> {
     let mut lines = req.lines();
@@ -315,7 +331,8 @@ fn parse_req(req: &str) -> Option<ReqType> {
 }
 
 fn check_fast<'a>(host: &str, eng: &'a Engine) -> Option<&'a str> {
-    let raw = host.split(':').next().unwrap_or(host);
+    let stripped = host.trim_start_matches("https://").trim_start_matches("http://");
+    let raw = stripped.split('/').next().unwrap_or(stripped).split(':').next().unwrap_or(stripped);
     let dom = raw.to_lowercase();
     let mut slice = dom.as_str();
     loop {
@@ -352,43 +369,30 @@ fn log_ev(
 }
 
 #[derive(Deserialize)]
-struct LogRec {
-    act: String,
-    host: String,
-    cat: String,
-}
+struct LogRec { act: String, host: String, cat: String }
 
-fn run_stats(
-    path: &Path,
-    watch: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn run_stats(watch: bool) -> Result<(), Box<dyn std::error::Error>> {
     loop {
-        if watch {
-            print!("\x1B[2J\x1B[1;1H");
-        }
-        print_stats(path)?;
-        if !watch {
-            break;
-        }
+        if watch { print!("\x1B[2J\x1B[1;1H"); }
+        print_stats()?;
+        if !watch { break; }
         println!("\n[SYS] Watching live (Ctrl+C to exit)...");
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
     Ok(())
 }
 
-fn print_stats(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = load_cfg(path)?;
-    let log_p = cfg.server.log_file
-        .unwrap_or_else(|| "immota-gate.log".to_string());
-    if !Path::new(&log_p).exists() {
-        println!("[SYS] No telemetry log found at {}", log_p);
+fn print_stats() -> Result<(), Box<dyn std::error::Error>> {
+    let lp = log_path();
+    if !lp.exists() {
+        println!("[SYS] No log found at {}", lp.display());
         return Ok(());
     }
     let (mut ok, mut blk) = (0usize, 0usize);
     let mut cats: HashMap<String, usize> = HashMap::new();
     let mut hosts: HashMap<String, usize> = HashMap::new();
 
-    for line in fs::read_to_string(&log_p)?.lines() {
+    for line in fs::read_to_string(&lp)?.lines() {
         if let Ok(r) = serde_json::from_str::<LogRec>(line) {
             if r.act == "BLOCK" {
                 blk += 1;
@@ -405,23 +409,17 @@ fn print_stats(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     println!("[SYS] IMMOTA-GATE TELEMETRY SUMMARY");
     println!("      Total: {} | Allowed: {} | Blocked: {} ({}%)",
         tot, ok, blk, pct);
-
-    let mut c_vec: Vec<_> = cats.into_iter().collect();
-    c_vec.sort_by(|a, b| b.1.cmp(&a.1));
-    if !c_vec.is_empty() {
+    let mut c_v: Vec<_> = cats.into_iter().collect();
+    c_v.sort_by(|a, b| b.1.cmp(&a.1));
+    if !c_v.is_empty() {
         println!("\n[SEC] Top Blocked Categories:");
-        for (c, n) in c_vec.iter().take(5) {
-            println!("      {:16} {}", c, n);
-        }
+        for (c, n) in c_v.iter().take(5) { println!("      {:16} {}", c, n); }
     }
-
-    let mut h_vec: Vec<_> = hosts.into_iter().collect();
-    h_vec.sort_by(|a, b| b.1.cmp(&a.1));
-    if !h_vec.is_empty() {
+    let mut h_v: Vec<_> = hosts.into_iter().collect();
+    h_v.sort_by(|a, b| b.1.cmp(&a.1));
+    if !h_v.is_empty() {
         println!("\n[SEC] Top Blocked Domains:");
-        for (h, n) in h_vec.iter().take(5) {
-            println!("      {:24} {}", h, n);
-        }
+        for (h, n) in h_v.iter().take(5) { println!("      {:24} {}", h, n); }
     }
     Ok(())
 }
