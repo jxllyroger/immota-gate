@@ -1,5 +1,7 @@
 #[path = "../db.rs"]
 mod db;
+#[path = "../sysproxy.rs"]
+mod sysproxy;
 
 use std::collections::HashMap;
 use std::process::{Child, Command};
@@ -72,6 +74,7 @@ fn main() {
 
     let mut win_proc: Option<Child> = None;
     let mut active = is_running(&win_proc);
+    sysproxy::set_system_proxy(active, "127.0.0.1:8080");
 
     let menu = Menu::new();
     let lbl = if active { "Stop Proxy" } else { "Start Proxy" };
@@ -148,6 +151,7 @@ fn main() {
         let now_active = is_running(&win_proc);
         if now_active != active {
             active = now_active;
+            sysproxy::set_system_proxy(active, "127.0.0.1:8080");
             let _ = tray.set_icon(Some(make_icon(active)));
             let _ = tray.set_tooltip(Some(if active {
                 "IMMOTA-GATE // ACTIVE"
