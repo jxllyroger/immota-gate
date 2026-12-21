@@ -100,7 +100,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.cmd.unwrap_or(Cmd::Serve) {
         Cmd::Serve => run_server(&dbp).await,
-        Cmd::Dns { bind, upstream } => start_dns(&dbp, &bind, &upstream).await,
+        Cmd::Dns { bind, upstream } => {
+            let up = upstream.unwrap_or_else(|| {
+                immota_core::open_core_db(&immota_core::core_db_path())
+                    .map(|c| immota_core::get_config(&c, "gate", "upstream", "1.1.1.1:53"))
+                    .unwrap_or_else(|_| "1.1.1.1:53".to_string())
+            });
+            start_dns(&dbp, &bind, &up).await
+        }
         Cmd::Init => {
             let conn = db::open_db(&dbp)?;
             db::seed_defaults(&conn)?;
