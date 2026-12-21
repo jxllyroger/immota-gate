@@ -1,18 +1,38 @@
 # immota-gate
 
-Deterministic, zero-telemetry HTTP/HTTPS egress filtering proxy written in Rust.
+Deterministic, zero-telemetry HTTP/HTTPS egress proxy in Rust.
 
-## Features
-- **Sub-microsecond `O(1)` domain & subdomain classification**
-- **HTTP (`GET`/`POST`) & HTTPS (`CONNECT`) support** with branded 403 block pages
-- **Air-gapped category lists** (`lists/*.txt`) + `policy.toml` rules
-- **Zero-downtime live policy reload** via `SIGHUP`
-- **Structured JSON telemetry logging**
-
-## Quick Install (Linux / Debian)
+## Quickstart
 ```bash
 cargo install --path . --root ~/.local
-mkdir -p ~/.config/immota-gate/lists ~/.local/state/immota-gate
-cp deploy/policy.example.toml ~/.config/immota-gate/policy.toml
-cp lists/*.txt ~/.config/immota-gate/lists/
+immota-gate init
+immota-gate serve
+```
+
+## CLI Commands
+```bash
+immota-gate --help            # Show available commands
+immota-gate init              # Generate config & starter list
+immota-gate check reddit.com  # Test domain classification
+immota-gate reload            # Hot-reload policy & lists
+immota-gate status            # Check systemd service status
+```
+
+## Configuration
+Drop plain-text lists into `~/.config/immota-gate/lists/<cat>.txt`
+and toggle categories in `~/.config/immota-gate/policy.toml`:
+```toml
+[server]
+bind_addr = "127.0.0.1:8080"
+lists_dir = "/home/user/.config/immota-gate/lists"
+
+[policy]
+blocked_categories = ["social", "ads", "telemetry"]
+```
+
+## Browser / Shell Usage
+```bash
+curl -x http://127.0.0.1:8080 -I https://rust-lang.org
+chromium --proxy-server="http://127.0.0.1:8080" \
+  --user-data-dir=/tmp/proxy-test
 ```

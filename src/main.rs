@@ -1,13 +1,36 @@
 use chrono::Utc;
+use clap::{Parser, Subcommand};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Parser)]
+#[command(name = "immota-gate", version, about = "Immota Egress Proxy")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the egress proxy server (default)
+    Serve,
+    /// Generate default config and lists directory
+    Init,
+    /// Hot-reload policy.toml and category lists
+    Reload,
+    /// Test how a domain is classified by active rules
+    Check { domain: String },
+    /// Show background service status
+    Status,
+}
 
 #[derive(Deserialize)]
 struct Config {
@@ -39,31 +62,109 @@ enum ReqType {
     Http(String),
 }
 
-fn cfg_path() -> String {
-    env::var("IMMOTA_GATE_CONFIG")
-        .unwrap_or_else(|_| "policy.toml".to_string())
+fn base_dir() -> PathBuf {
+    if let Ok(h) = env::var("HOME") {
+        return PathBuf::from(h).join(".config/immota-gate");
+    }
+    if let Ok(a) = env::var("APPDATA") {
+        return PathBuf::from(a).join("immota-gate");
+    }
+    PathBuf::from(".")
+}
+
+fn cfg_path() -> PathBuf {
+    if let Ok(p) = env::var("IMMOTA_GATE_CONFIG") {
+        return PathBuf::from(p);
+    }
+    let xdg = base_dir().join("policy.toml");
+    if xdg.exists() { return xdg; }
+    PathBuf::from("policy.toml")
+}
+
+fn load_cfg(path: &Path) -> Result<Config, Box<dyn std::error::Error>> {
+    if !path.exists() {
+        eprintln!("[ERR] Config missing: {}", path.display());
+        eprintln!("[TIP] Run `immota-gate init` first.");
+        std::process::exit(1);
+    }
+    Ok(toml::from_str(&fs::read_to_string(path)?)?)
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
     let path = cfg_path();
-    let raw = fs::read_to_string(&path)?;
-    let cfg: Config = toml::from_str(&raw)?;
+
+    match cli.cmd.unwrap_or(Cmd::Serve) {
+        Cmd::Serve => run_server(path).await,
+        Cmd::Init => run_init(),
+        Cmd::Check { domain } => {
+            let eng = build_engine(&load_cfg(&path)?)?;
+            match check_fast(&domain, &eng) {
+                Some(c) => println!("[BLK] {} -> [{}]", domain, c),
+                None => println!("[OK ] {} -> allowed", domain),
+            }
+            Ok(())
+        }
+        Cmd::Reload => {
+            let _ = Command::new("systemctl")
+                .args(["--user", "reload", "immota-gate"])
+                .status()?;
+            println!("[SYS] Reload signal sent");
+            Ok(())
+        }
+        Cmd::Status => {
+            let _ = Command::new("systemctl")
+                .args(["--user", "status", "immota-gate", "--no-pager"])
+                .status()?;
+            Ok(())
+        }
+    }
+}
+
+fn run_init() -> Result<(), Box<dyn std::error::Error>> {
+    let base = base_dir();
+    let lists = base.join("lists");
+    let pol = base.join("policy.toml");
+    fs::create_dir_all(&lists)?;
+
+    if !pol.exists() {
+        let dir = lists.display().to_string().replace('\\', "/");
+        let body = format!(
+            "[server]\nbind_addr = \"127.0.0.1:8080\"\n\
+            lists_dir = \"{}\"\n\n\
+            [policy]\nblocked_categories = [\"social\", \"ads\"]\n\n\
+            [domains]\n\"example.com\" = \"ads\"\n",
+            dir
+        );
+        fs::write(&pol, body)?;
+        println!("[SYS] Created {}", pol.display());
+    }
+    let soc = lists.join("social.txt");
+    if !soc.exists() {
+        fs::write(&soc, "reddit.com\nx.com\ntiktok.com\n")?;
+        println!("[SYS] Created {}", soc.display());
+    }
+    Ok(())
+}
+
+async fn run_server(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = load_cfg(&path)?;
     let bind = cfg.server.bind_addr.clone();
 
     let logger = cfg.server.log_file.as_ref().map(|p| {
-        if let Some(parent) = Path::new(p).parent() {
-            let _ = fs::create_dir_all(parent);
+        if let Some(par) = Path::new(p).parent() {
+            let _ = fs::create_dir_all(par);
         }
         let f = OpenOptions::new().create(true).append(true).open(p);
-        Arc::new(Mutex::new(f.expect("failed to open log file")))
+        Arc::new(Mutex::new(f.expect("log open failed")))
     });
 
     let engine = Arc::new(RwLock::new(build_engine(&cfg)?));
     spawn_reloader(Arc::clone(&engine), path);
 
     let listener = TcpListener::bind(&bind).await?;
-    println!("[SYS] immota-gate active on {} (HUP to reload)", bind);
+    println!("[SYS] immota-gate active on {}", bind);
 
     loop {
         let (mut client, peer) = listener.accept().await?;
@@ -81,79 +182,72 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ReqType::Connect(h) | ReqType::Http(h) => h.clone(),
             };
 
-            let blocked_cat = {
-                let guard = eng.read().unwrap();
-                check_fast(&host, &guard).map(String::from)
+            let blocked = {
+                let g = eng.read().unwrap();
+                check_fast(&host, &g).map(String::from)
             };
 
-            if let Some(cat) = blocked_cat {
-                log_event(&log, "BLOCK", &peer.to_string(), &host, &cat);
-                let resp = block_response(&kind, &host, &cat);
+            if let Some(cat) = blocked {
+                log_ev(&log, "BLOCK", &peer.to_string(), &host, &cat);
+                let resp = block_resp(&kind, &host, &cat);
                 let _ = client.write_all(resp.as_bytes()).await;
                 return;
             }
 
-            log_event(&log, "ALLOW", &peer.to_string(), &host, "pass");
-            match kind {
-                ReqType::Connect(_) => {
-                    if let Ok(mut srv) = TcpStream::connect(&host).await {
-                        let ok = b"HTTP/1.1 200 Connection Established\r\n\r\n";
-                        let _ = client.write_all(ok).await;
-                        let _ = copy_bidirectional(&mut client, &mut srv).await;
-                    }
+            log_ev(&log, "ALLOW", &peer.to_string(), &host, "pass");
+            if let Ok(mut srv) = TcpStream::connect(&host).await {
+                if matches!(kind, ReqType::Connect(_)) {
+                    let ok = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+                    let _ = client.write_all(ok).await;
+                } else {
+                    let _ = srv.write_all(&buf[..n]).await;
                 }
-                ReqType::Http(_) => {
-                    if let Ok(mut srv) = TcpStream::connect(&host).await {
-                        let _ = srv.write_all(&buf[..n]).await;
-                        let _ = copy_bidirectional(&mut client, &mut srv).await;
-                    }
-                }
+                let _ = copy_bidirectional(&mut client, &mut srv).await;
             }
         });
     }
 }
 
-fn block_response(kind: &ReqType, host: &str, cat: &str) -> String {
+fn block_resp(kind: &ReqType, host: &str, cat: &str) -> String {
     if matches!(kind, ReqType::Connect(_)) {
         return "HTTP/1.1 403 Forbidden\r\n\r\n".to_string();
     }
-    let body = format!(
-        "<!doctype html><html><body style='background:#0b0d10;color:#e2e8f0;\
-        font-family:monospace;padding:3rem;line-height:1.6'>\
-        <div style='max-width:560px;border:1px solid #1e293b;padding:2rem'>\
-        <div style='color:#ef4444;font-weight:bold'>[SEC] EGRESS BLOCKED</div>\
-        <h2 style='margin:0.5rem 0'>IMMOTA-GATE // POLICY ENFORCEMENT</h2>\
-        <p style='color:#94a3b8'>Target: <b>{}</b><br>\
-        Classification: <b>[{}]</b><br>Status: <b>403 FORBIDDEN</b></p>\
+    let b = format!(
+        "<!doctype html><html><body style='background:#0b0d10;\
+        color:#e2e8f0;font-family:monospace;padding:3rem'>\
+        <div style='max-width:540px;border:1px solid #1e293b;\
+        padding:2rem'><div style='color:#ef4444'>\
+        [SEC] EGRESS BLOCKED</div><h2>IMMOTA-GATE</h2>\
+        <p>Target: <b>{}</b><br>Category: <b>[{}]</b></p>\
         </div></body></html>",
         host, cat
     );
     format!(
         "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\n\
         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
+        b.len(), b
     )
 }
 
 #[cfg(unix)]
-fn spawn_reloader(engine: Arc<RwLock<Engine>>, path: String) {
+fn spawn_reloader(engine: Arc<RwLock<Engine>>, path: PathBuf) {
     use tokio::signal::unix::{SignalKind, signal};
     tokio::spawn(async move {
         let mut hup = signal(SignalKind::hangup()).unwrap();
         while hup.recv().await.is_some() {
-            if let Ok(raw) = fs::read_to_string(&path) {
-                if let Ok(cfg) = toml::from_str::<Config>(&raw) {
-                    if let Ok(new_eng) = build_engine(&cfg) {
-                        let count = new_eng.rules.len();
-                        *engine.write().unwrap() = new_eng;
-                        println!("[SYS] Reloaded policy ({} rules)", count);
-                    }
+            if let Ok(cfg) = load_cfg(&path) {
+                if let Ok(new_e) = build_engine(&cfg) {
+                    let c = new_e.rules.len();
+                    *engine.write().unwrap() = new_e;
+                    println!("[SYS] Reloaded ({} rules)", c);
                 }
             }
         }
     });
 }
+
+#[cfg(not(unix))]
+fn spawn_reloader(_e: Arc<RwLock<Engine>>, _p: PathBuf) {}
 
 fn build_engine(cfg: &Config) -> io::Result<Engine> {
     let mut rules = HashMap::new();
@@ -171,17 +265,16 @@ fn build_engine(cfg: &Config) -> io::Result<Engine> {
 
 fn load_dir(dir: &Path, map: &mut HashMap<String, String>) -> io::Result<()> {
     if !dir.exists() { return Ok(()); }
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("txt") {
+    for ent in fs::read_dir(dir)? {
+        let p = ent?.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("txt") {
             continue;
         }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
         let cat = stem.to_string();
-        let content = fs::read_to_string(&path)?;
-        for line in content.lines() {
+        for line in fs::read_to_string(&p)?.lines() {
             let clean = line.split('#').next().unwrap_or("").trim();
             if !clean.is_empty() {
                 map.insert(clean.to_lowercase(), cat.clone());
@@ -193,11 +286,9 @@ fn load_dir(dir: &Path, map: &mut HashMap<String, String>) -> io::Result<()> {
 
 fn parse_req(req: &str) -> Option<ReqType> {
     let mut lines = req.lines();
-    let first = lines.next()?;
-    let mut parts = first.split_whitespace();
+    let mut parts = lines.next()?.split_whitespace();
     let method = parts.next()?;
     let target = parts.next()?;
-
     if method == "CONNECT" {
         return Some(ReqType::Connect(target.to_string()));
     }
@@ -218,43 +309,38 @@ fn parse_req(req: &str) -> Option<ReqType> {
 }
 
 fn check_fast<'a>(host: &str, eng: &'a Engine) -> Option<&'a str> {
-    let raw_dom = host.split(':').next().unwrap_or(host);
-    let dom = raw_dom.to_lowercase();
+    let raw = host.split(':').next().unwrap_or(host);
+    let dom = raw.to_lowercase();
     let mut slice = dom.as_str();
-
     loop {
         if let Some(cat) = eng.rules.get(slice) {
-            if eng.blocked.contains(cat) {
-                return Some(cat.as_str());
-            }
+            if eng.blocked.contains(cat) { return Some(cat.as_str()); }
             return None;
         }
         match slice.find('.') {
-            Some(idx) => slice = &slice[idx + 1..],
+            Some(i) => slice = &slice[i + 1..],
             None => return None,
         }
     }
 }
 
-fn log_event(
+fn log_ev(
     logger: &Option<Arc<Mutex<fs::File>>>,
-    action: &str,
+    act: &str,
     peer: &str,
     host: &str,
     cat: &str,
 ) {
     let ts = Utc::now().to_rfc3339();
-    println!("[{}] {} -> {} [{}]", action, peer, host, cat);
+    println!("[{}] {} -> {} [{}]", act, peer, host, cat);
     if let Some(mtx) = logger {
-        let line = format!(
-            "{{\"ts\":\"{}\",\"act\":\"{}\",\"peer\":\"{}\",\"host\":\"{}\",\"cat\":\"{}\"}}\n",
-            ts, action, peer, host, cat
+        let j = format!(
+            "{{\"ts\":\"{}\",\"act\":\"{}\",\"peer\":\"{}\",\
+            \"host\":\"{}\",\"cat\":\"{}\"}}\n",
+            ts, act, peer, host, cat
         );
         if let Ok(mut f) = mtx.lock() {
-            let _ = f.write_all(line.as_bytes());
+            let _ = f.write_all(j.as_bytes());
         }
     }
 }
-
-#[cfg(not(unix))]
-fn spawn_reloader(_engine: Arc<RwLock<Engine>>, _path: String) {}
