@@ -149,7 +149,7 @@ pub fn apply_override(dbp: &PathBuf, act: &str, raw_dom: &str) {
         let _ = conn.execute("INSERT OR IGNORE INTO categories (name, blocked) VALUES ('manual', 1)", []);
         let _ = conn.execute("INSERT OR REPLACE INTO domains (domain, category) VALUES (?1, 'manual')", [&dom]);
     } else {
-        let _ = conn.execute("DELETE FROM domains WHERE domain = ?1", [&dom]);
+        let _ = conn.execute("INSERT OR REPLACE INTO domains (domain, category) VALUES (?1, 'allow')", [&dom]);
     }
     trigger_reload();
 }
