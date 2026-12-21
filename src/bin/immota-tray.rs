@@ -89,12 +89,14 @@ fn main() {
     }
 
     let i_update = MenuItem::new("Update Blocklists (Pull)", true, None);
+    let i_settings = MenuItem::new("Settings...", true, None);
     let i_reload = MenuItem::new("Reload Rules", true, None);
     let i_quit = MenuItem::new("Quit Tray", true, None);
 
     let _ = menu.append_items(&[
         &i_toggle,
         &sub_cats,
+        &i_settings,
         &i_update,
         &i_reload,
         &PredefinedMenuItem::separator(),
@@ -136,6 +138,12 @@ fn main() {
                 let _ = Command::new("immota-gate").arg("reload").status();
             } else if ev.id == i_toggle.id() {
                 toggle_proxy(&mut win_proc, active);
+            } else if ev.id == i_settings.id() {
+                let _ = Command::new("immota-gate").arg("ui").spawn();
+                #[cfg(target_os = "linux")]
+                let _ = Command::new("xdg-open").arg("http://127.0.0.1:8081").spawn();
+                #[cfg(target_os = "windows")]
+                let _ = Command::new("cmd").args(["/C", "start", "http://127.0.0.1:8081"]).spawn();
             } else if ev.id == i_update.id() {
                 let _ = Command::new("immota-gate").arg("update").spawn();
             } else if ev.id == i_reload.id() {

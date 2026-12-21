@@ -1,6 +1,7 @@
 mod db;
 mod dns;
 mod sysdns;
+mod ui;
 
 use chrono::Utc;
 use clap::{Parser, Subcommand};
@@ -45,8 +46,17 @@ enum Cmd {
     Reload,
     /// Test how a domain is classified
     Check { domain: String },
+    /// Block a specific domain immediately
+    Block { domain: String },
+    /// Whitelist/unblock a specific domain immediately
+    Allow { domain: String },
     /// Show background service status
     Status,
+    /// Open local Settings web UI
+    Ui {
+        #[arg(short, long, default_value = "127.0.0.1:8081")]
+        bind: String,
+    },
     /// Set or view fallback DNS restored on stop (e.g. 1.1.1.1 or auto)
     Fallback { dns: Option<String> },
     /// Summarize JSON telemetry logs
@@ -79,7 +89,7 @@ fn bind_addr() -> String {
         .unwrap_or_else(|_| "127.0.0.1:8080".to_string())
 }
 
-fn log_path() -> std::path::PathBuf {
+pub(crate) fn log_path() -> std::path::PathBuf {
     db::db_path().with_file_name("immota-gate.log")
 }
 
@@ -100,6 +110,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Update => run_update(&dbp),
         Cmd::List { action } => run_list(&dbp, action),
+        Cmd::Block { domain } => {
+            ui::apply_override(&dbp, "block", &domain);
+            println!("[BLK] Added override for {}", domain);
+            Ok(())
+        }
+        Cmd::Allow { domain } => {
+            ui::apply_override(&dbp, "allow", &domain);
+            println!("[OK ] Removed block for {}", domain);
+            Ok(())
+        }
         Cmd::Check { domain } => {
             let conn = db::open_db(&dbp)?;
             let (rules, blocked) = db::load_memory(&conn)?;
@@ -124,6 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
+        Cmd::Ui { bind } => ui::run_ui(&bind, dbp).await,
         Cmd::Status => {
             let _ = Command::new("systemctl")
                 .args(["--user", "status", "immota-gate", "--no-pager"])
@@ -134,7 +155,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn trigger_reload() {
+pub(crate) fn trigger_reload() {
     #[cfg(unix)]
     {
         let _ = Command::new("systemctl")
